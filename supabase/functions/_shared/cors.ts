@@ -55,7 +55,10 @@ export function corsHeadersForRequest(req: Request): Record<string, string> {
 export function preflightResponse(req: Request): Response {
   const headers = corsHeadersForRequest(req);
   if (!headers["Access-Control-Allow-Origin"]) {
-    return new Response(null, { status: 403 });
+    // Disallowed origin: empty body, no ACAO echo.
+    return new Response(null, { status: 403, headers });
   }
-  return new Response("ok", { status: 204, headers });
+  // HTTP 204 must not carry a body — Deno/Fetch throw TypeError otherwise
+  // (hosted OPTIONS → EDGE_FUNCTION_ERROR / HTTP 500).
+  return new Response(null, { status: 204, headers });
 }
