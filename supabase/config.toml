@@ -506,8 +506,10 @@ verify_jwt = true
 import_map = "./functions/update-expense-v2/deno.json"
 entrypoint = "./functions/update-expense-v2/index.ts"
 
+# DEPRECATED / NON-CANONICAL — Mode B local quarantine (MB-D15).
+# Canonical broker is sso-complete. Do not deploy PoC. Hosted publish state UNCONFIRMED.
 [functions.sso-complete-poc]
-enabled = true
+enabled = false
 verify_jwt = false
 import_map = "./functions/sso-complete-poc/deno.json"
 entrypoint = "./functions/sso-complete-poc/index.ts"
@@ -517,6 +519,13 @@ enabled = true
 verify_jwt = false
 import_map = "./functions/sso-complete/deno.json"
 entrypoint = "./functions/sso-complete/index.ts"
+
+# REC08 UX — explicit Create Account after post-auth continuation (not a product session).
+[functions.registration-complete]
+enabled = true
+verify_jwt = false
+import_map = "./functions/registration-complete/deno.json"
+entrypoint = "./functions/registration-complete/index.ts"
 
 [functions.billing-entitlements]
 enabled = true

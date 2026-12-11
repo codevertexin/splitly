@@ -4,11 +4,8 @@ const STORAGE_KEY = 'splitly_sso_return_to';
 export const DEFAULT_SSO_RETURN = '/dashboard';
 
 /** sessionStorage keys marking a ticket as already consumed (avoid double SSO). */
-export const SSO_TICKET_DONE_PREFIX = 'splitly_sso_ticket_done:';
-
-export function ssoTicketDoneKey(ticket: string): string {
-  return `${SSO_TICKET_DONE_PREFIX}${ticket}`;
-}
+export { SSO_TICKET_DONE_PREFIX, ssoTicketDoneKey } from './ssoTicketMarker';
+import { SSO_TICKET_DONE_PREFIX } from './ssoTicketMarker';
 
 /** Remove all SSO ticket consumption markers (sessionStorage). */
 export function clearSsoTicketConsumptionMarkers(): void {

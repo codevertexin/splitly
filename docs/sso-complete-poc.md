@@ -1,8 +1,13 @@
-# PoC: `sso-complete-poc` (Fase 2A.0)
+# PoC: `sso-complete-poc` (Fase 2A.0) — DEPRECATED
+
+> **QUARANTINE (2026-12-09 / MB-D15):** Non-canonical. Canonical broker is **`sso-complete`**.
+> Local `supabase/config.toml` sets `[functions.sso-complete-poc] enabled = false`.
+> SPA does not invoke this function. **Hosted publish state: UNCONFIRMED** — do not assume unpublished.
+> Do not delete hosted functions in this order. Historical evidence retained.
 
 Edge Function isolada que valida um ticket SSO do Auth Core (CodeVertex) e devolve uma sessão Supabase **local** da Splitly.
 
-**Estado:** PoC técnico apenas — **não** ligado à UI, rotas (`/sso/callback`), `Auth.tsx`, `App.tsx`, RLS, JWT, billing ou fluxo de login atual.
+**Estado:** PoC técnico **deprecated** — **não** ligado à UI, rotas (`/sso/callback`), `Auth.tsx`, `App.tsx`, RLS, JWT, billing ou fluxo de login atual.
 
 ## Objetivo
 

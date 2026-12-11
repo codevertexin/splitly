@@ -1,5 +1,7 @@
 import { serve } from "https://deno.land/std@0.224.0/http/server.ts";
 import { corsHeadersForRequest, preflightResponse } from "../_shared/cors.ts";
+import { evaluateSplitlyMembershipAPlus } from "../_shared/splitlyMembershipPolicy.ts";
+import { insertPendingContinuation } from "../_shared/registrationContinuation.ts";
 import { createClient, type SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
 
 const APP_CODE = "SPLITLY";
@@ -35,6 +37,11 @@ type ConsumeTicketResponse = {
   profile?: CoreProfile;
   memberships?: AppMembership[];
   app_memberships?: AppMembership[];
+  /**
+   * NON-NORMATIVE: not on Auth Core wire. Optional local defensive hook only;
+   * absence is expected and must not block FREE entry.
+   */
+  security_access_prohibited?: boolean;
   message?: string;
   error?: string;
 };
@@ -56,6 +63,9 @@ function jsonResponse(req: Request, body: unknown, status = 200) {
     headers: {
       ...corsHeadersForRequest(req),
       "Content-Type": "application/json",
+      // SEC-R01: continuation_token / session material must not be cached.
+      "Cache-Control": "no-store",
+      Pragma: "no-cache",
     },
   });
 }
@@ -148,31 +158,13 @@ function isDuplicateEmailCreateUserError(err: unknown): boolean {
   );
 }
 
-function listMemberships(payload: ConsumeTicketResponse): AppMembership[] {
-  if (Array.isArray(payload.memberships)) return payload.memberships;
-  if (Array.isArray(payload.app_memberships)) return payload.app_memberships;
-  return [];
-}
-
-function validateSplitlyMembership(payload: ConsumeTicketResponse): string | null {
-  const memberships = listMemberships(payload);
-  if (memberships.length === 0) return null;
-
-  const splitly = memberships.find((m) => {
-    const code = (m.app_code ?? m.app ?? "").toUpperCase();
-    return code === APP_CODE;
-  });
-
-  if (!splitly) {
-    return `No ${APP_CODE} app membership in Auth Core payload`;
-  }
-
-  const status = (splitly.status ?? "").toLowerCase();
-  if (status !== "active") {
-    return `${APP_CODE} membership is not active (status: ${splitly.status ?? "unknown"})`;
-  }
-
-  return null;
+/** @deprecated Prefer evaluateSplitlyMembershipAPlus — kept name for call-site clarity. */
+function validateSplitlyMembership(payload: ConsumeTicketResponse): {
+  ok: true;
+} | { ok: false; code: string; message: string } {
+  const decision = evaluateSplitlyMembershipAPlus(payload);
+  if (decision.allow) return { ok: true };
+  return { ok: false, code: decision.code, message: decision.message };
 }
 
 function buildUserMetadata(profile: CoreProfile, codevertexUserId: string) {
@@ -417,9 +409,11 @@ async function createSessionViaMagicLink(
 }
 
 /**
- * Link pre-SSO local auth user (same email, codevertex_user_id NULL) to this Core identity.
+ * ADP-R01: Email coincidence is not sufficient ownership proof.
+ * When createUser hits duplicate email, do NOT auto-bind via email.
+ * Only recover if the single local profile is already bound to this codevertex_user_id.
  */
-async function linkExistingLocalUser(
+async function resolveDuplicateEmailWithoutUnsafeLink(
   admin: SupabaseClient,
   coreProfile: CoreProfile,
   codevertexUserId: string,
@@ -429,9 +423,10 @@ async function linkExistingLocalUser(
     return {
       error: {
         ok: false,
-        step: "link_existing_local_user",
-        code: "link_requires_core_email",
-        message: "Cannot link by email: Auth Core profile has no email",
+        step: "identity_reconciliation",
+        code: "reconciliation_required",
+        message:
+          "Local account conflict without verifiable Core email; manual reconciliation required",
       },
     };
   }
@@ -446,9 +441,9 @@ async function linkExistingLocalUser(
     return {
       error: {
         ok: false,
-        step: "link_existing_local_user",
-        code: "link_no_local_auth_user",
-        message: "No local auth user found for this email after duplicate registration error",
+        step: "identity_reconciliation",
+        code: "reconciliation_required",
+        message: "Duplicate email reported but no local auth user found; manual reconciliation required",
       },
     };
   }
@@ -457,15 +452,14 @@ async function linkExistingLocalUser(
     return {
       error: {
         ok: false,
-        step: "link_existing_local_user",
+        step: "identity_reconciliation",
         code: "ambiguous_local_account_linking",
-        message: "Multiple local auth users share this email; cannot link safely",
+        message: "Multiple local auth users share this email; cannot bind safely",
       },
     };
   }
 
   const localUserId = matchingAuthIds[0]!;
-
   const { data: authUserData, error: getUserErr } = await admin.auth.admin.getUserById(
     localUserId,
   );
@@ -473,19 +467,18 @@ async function linkExistingLocalUser(
     return {
       error: {
         ok: false,
-        step: "link_existing_local_user",
+        step: "identity_reconciliation",
         code: "local_auth_user_not_found",
         message: getUserErr?.message ?? "auth.admin.getUserById returned no user",
       },
     };
   }
 
-  const localAuthEmail = authUserData.user.email;
-  if (!emailsMatchForLinking(coreEmailRaw, localAuthEmail)) {
+  if (!emailsMatchForLinking(coreEmailRaw, authUserData.user.email)) {
     return {
       error: {
         ok: false,
-        step: "link_existing_local_user",
+        step: "identity_reconciliation",
         code: "email_mismatch",
         message: "Local auth email does not match Auth Core email",
       },
@@ -504,7 +497,7 @@ async function linkExistingLocalUser(
     return {
       error: {
         ok: false,
-        step: "link_existing_local_user",
+        step: "identity_reconciliation",
         code: "db_error",
         message: profileErr.message,
       },
@@ -515,9 +508,9 @@ async function linkExistingLocalUser(
     return {
       error: {
         ok: false,
-        step: "link_existing_local_user",
-        code: "link_missing_profile",
-        message: "No profiles row for local auth user",
+        step: "identity_reconciliation",
+        code: "reconciliation_required",
+        message: "No profiles row for conflicting local auth user",
       },
     };
   }
@@ -529,13 +522,14 @@ async function linkExistingLocalUser(
     return {
       error: {
         ok: false,
-        step: "link_existing_local_user",
+        step: "identity_reconciliation",
         code: "account_already_linked_to_different_codevertex_user",
         message: "This Splitly profile is already linked to another CodeVertex user",
       },
     };
   }
 
+  // Already bound to this Core identity — safe to continue (idempotent SSO).
   if (existingCv === codevertexUserId) {
     const patch = buildNonDestructiveProfilePatch(
       row,
@@ -549,54 +543,26 @@ async function linkExistingLocalUser(
         return {
           error: {
             ok: false,
-            step: "link_existing_local_user",
+            step: "identity_reconciliation",
             code: "db_error",
             message: syncErr.message,
           },
         };
       }
     }
-    console.log(
-      JSON.stringify({
-        step: "link_existing_local_user",
-        mode: "already_linked_same_codevertex",
-        local_user_id: localUserId,
-        codevertex_user_id: codevertexUserId,
-      }),
-    );
     return { localUserId };
   }
 
-  const patch = buildNonDestructiveProfilePatch(
-    row,
-    coreProfile,
-    codevertexUserId,
-    resolveEmail(coreProfile, codevertexUserId),
-  );
-  patch.codevertex_user_id = codevertexUserId;
-
-  const { error: updateErr } = await admin.from("profiles").update(patch).eq("id", localUserId);
-  if (updateErr) {
-    return {
-      error: {
-        ok: false,
-        step: "link_existing_local_user",
-        code: "db_error",
-        message: updateErr.message,
-      },
-    };
-  }
-
-  console.log(
-    JSON.stringify({
-      step: "link_existing_local_user",
-      mode: "linked_null_codevertex",
-      local_user_id: localUserId,
-      codevertex_user_id: codevertexUserId,
-    }),
-  );
-
-  return { localUserId };
+  // Unlinked local profile with matching email only — do NOT auto-bind (ADP-R01 / MB-D06).
+  return {
+    error: {
+      ok: false,
+      step: "identity_reconciliation",
+      code: "reconciliation_required",
+      message:
+        "Existing local account email matches Core identity but is not bound to codevertex_user_id; automatic email linking is disabled",
+    },
+  };
 }
 
 serve(async (req) => {
@@ -654,9 +620,9 @@ serve(async (req) => {
     return fail(req, "validate_core", "missing_profile_id", "Auth Core profile.id is required");
   }
 
-  const membershipError = validateSplitlyMembership(corePayload);
-  if (membershipError) {
-    return fail(req, "validate_core", "membership_inactive", membershipError);
+  const membershipGate = validateSplitlyMembership(corePayload);
+  if (!membershipGate.ok) {
+    return fail(req, "validate_core", membershipGate.code, membershipGate.message, 403);
   }
 
   const codevertexUserId = coreProfile.id.trim();
@@ -683,65 +649,57 @@ serve(async (req) => {
 
   let localUserId: string;
 
-  if (existingProfile) {
-    localUserId = existingProfile.id as string;
-
-    const patch = buildNonDestructiveProfilePatch(
-      existingProfile as LocalProfileRow,
-      coreProfile,
-      codevertexUserId,
-      email,
-    );
-    if (Object.keys(patch).length > 0) {
-      const { error: syncError } = await admin
-        .from("profiles")
-        .update(patch)
-        .eq("id", localUserId);
-
-      if (syncError) {
-        return fail(req, "sync_profile", "db_error", syncError.message, 500);
-      }
+  // REC08 UX Option A: no operational account → no createUser / no session on this path.
+  // Explicit Create Account uses registration-complete with a short-lived continuation.
+  if (!existingProfile) {
+    const cont = await insertPendingContinuation(admin, codevertexUserId);
+    if ("error" in cont) {
+      return fail(
+        req,
+        "registration_continuation",
+        "continuation_persist_failed",
+        cont.error,
+        500,
+      );
     }
-  } else {
-    const { data: createdUser, error: createUserError } = await admin.auth.admin.createUser({
-      email,
-      email_confirm: true,
-      user_metadata: buildUserMetadata(coreProfile, codevertexUserId),
-    });
+    return jsonResponse(
+      req,
+      {
+        ok: false,
+        step: "account_lifecycle",
+        code: "account_not_created",
+        message: "No Splitly operational account for this identity",
+        continuation_token: cont.token,
+        codevertex_user_id: codevertexUserId,
+        email,
+        full_name: coreProfile.full_name ?? null,
+        username: coreProfile.username ?? null,
+        preferred_language: coreProfile.preferred_language ?? null,
+        avatar_url: coreProfile.avatar_url ?? null,
+        timezone: coreProfile.timezone ?? null,
+        default_currency: coreProfile.default_currency ?? null,
+        has_session: false,
+      },
+      403,
+    );
+  }
 
-    if (createUserError || !createdUser?.user) {
-      if (
-        createUserError &&
-        isDuplicateEmailCreateUserError(createUserError) &&
-        getCoreEmailForLinking(coreProfile)
-      ) {
-        const linkResult = await linkExistingLocalUser(
-          admin,
-          coreProfile,
-          codevertexUserId,
-        );
-        if ("error" in linkResult) {
-          return jsonResponse(req, linkResult.error, 409);
-        }
-        localUserId = linkResult.localUserId;
-      } else {
-        return fail(req, 
-          "create_auth_user",
-          "create_user_failed",
-          createUserError?.message ?? "auth.admin.createUser returned no user",
-          500,
-        );
-      }
-    } else {
-      localUserId = createdUser.user.id;
+  localUserId = existingProfile.id as string;
 
-      const { error: insertProfileError } = await admin
-        .from("profiles")
-        .insert(buildProfileInsert(localUserId, codevertexUserId, coreProfile, email));
+  const patch = buildNonDestructiveProfilePatch(
+    existingProfile as LocalProfileRow,
+    coreProfile,
+    codevertexUserId,
+    email,
+  );
+  if (Object.keys(patch).length > 0) {
+    const { error: syncError } = await admin
+      .from("profiles")
+      .update(patch)
+      .eq("id", localUserId);
 
-      if (insertProfileError) {
-        return fail(req, "create_profile", "db_error", insertProfileError.message, 500);
-      }
+    if (syncError) {
+      return fail(req, "sync_profile", "db_error", syncError.message, 500);
     }
   }
 

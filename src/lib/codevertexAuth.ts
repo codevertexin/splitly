@@ -60,13 +60,26 @@ function resolveLoginOptions(returnToOrOptions?: string | AuthLoginOptions): Aut
   return returnToOrOptions ?? {};
 }
 
-/** Auth Core login. `returnTo` is stored for post-callback navigation (not sent as `return_url`). */
+/**
+ * Auth Core Sign In. Does NOT authorize Splitly operational account creation.
+ * Without a local profile, sso-complete returns account_not_created (no session).
+ */
 export function getAuthLoginUrl(returnToOrOptions?: string | AuthLoginOptions): string {
   const options = resolveLoginOptions(returnToOrOptions);
   if (options.returnTo) storeSsoReturnTo(options.returnTo);
+  try {
+    sessionStorage.removeItem('splitly_registration_continuation_v1');
+  } catch {
+    /* ignore */
+  }
   return loginOrRegisterUrl('/auth/login');
 }
 
+/**
+ * Auth Core Create Account journey (central register UI).
+ * Operational Splitly account is created only after verified post-auth continuation
+ * via registration-complete — never by this URL alone.
+ */
 export function getAuthRegisterUrl(returnTo?: string): string {
   if (returnTo) storeSsoReturnTo(returnTo);
   return loginOrRegisterUrl('/auth/register');
