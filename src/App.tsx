@@ -41,18 +41,11 @@ function LegacySsoCallbackRedirect() {
   return <Navigate to={`/sso/callback${search}${hash}`} replace />;
 }
 
-function isSsoCallbackLocation(): boolean {
-  if (typeof window === 'undefined') return false;
-  const path = window.location.pathname.replace(/\/+$/, '') || '/';
-  return path === '/sso/callback' || path === '/callback';
-}
-
-function PublicSsoRoutes() {
+function FullPageLoader() {
   return (
-    <Routes>
-      <Route path="/callback" element={<LegacySsoCallbackRedirect />} />
-      <Route path="/sso/callback" element={<SsoCallbackPage />} />
-    </Routes>
+    <div className="flex items-center justify-center min-h-screen bg-white">
+      <Loader2 className="w-8 h-8 text-blue-600 animate-spin" />
+    </div>
   );
 }
 
@@ -137,23 +130,10 @@ export default function App() {
     }
   }, [session?.user?.id]);
 
-  if (loading && isSsoCallbackLocation()) {
-    return (
-      <BrowserRouter>
-        <PublicSsoRoutes />
-      </BrowserRouter>
-    );
-  }
-
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center min-h-screen bg-white">
-        <Loader2 className="w-8 h-8 text-blue-600 animate-spin" />
-      </div>
-    );
-  }
-
-  if (!isSupabaseConfigured) {
+  // Single stable BrowserRouter for the whole app lifetime.
+  // P4-OBS01: swapping BrowserRouter on loading→ready remounted SsoCallbackPage after
+  // URL ticket scrub → false "missing ticket". Keep /sso/callback mounted continuously.
+  if (!isSupabaseConfigured && !loading) {
     return (
       <div className="flex flex-col items-center justify-center min-h-screen p-6 bg-slate-50 text-center">
         <BrandLogo className="h-12 sm:h-14 w-auto max-w-[min(100vw,18rem)] mx-auto mb-6" />
@@ -199,15 +179,20 @@ export default function App() {
         <Routes>
           <Route path="/callback" element={<LegacySsoCallbackRedirect />} />
           <Route path="/sso/callback" element={<SsoCallbackPage />} />
-          <Route path="/login" element={<LoginRedirectPage />} />
-          <Route path="/register" element={<RegisterRedirectPage />} />
-          <Route path="/profile" element={<ProfileRedirectPage />} />
-          <Route path="/help" element={<HelpRedirectPage />} />
+          <Route path="/login" element={loading ? <FullPageLoader /> : <LoginRedirectPage />} />
+          <Route path="/register" element={loading ? <FullPageLoader /> : <RegisterRedirectPage />} />
+          <Route path="/profile" element={loading ? <FullPageLoader /> : <ProfileRedirectPage />} />
+          <Route path="/help" element={loading ? <FullPageLoader /> : <HelpRedirectPage />} />
           {import.meta.env.DEV && (
             <Route path="/dev-login" element={<DevLoginPage />} />
           )}
-          <Route path="/invite/:token" element={<InviteEntryPage session={session} />} />
-          {!session ? (
+          <Route
+            path="/invite/:token"
+            element={loading ? <FullPageLoader /> : <InviteEntryPage session={session} />}
+          />
+          {loading ? (
+            <Route path="*" element={<FullPageLoader />} />
+          ) : !session ? (
             <Route path="*" element={<Auth />} />
           ) : (
             <Route path="/" element={<AppLayout session={session} />}>

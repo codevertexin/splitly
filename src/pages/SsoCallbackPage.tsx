@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 import { AlertCircle, Loader2 } from 'lucide-react';
@@ -18,6 +18,17 @@ import {
   readRegistrationContinuation,
   storeRegistrationContinuation,
 } from '../lib/registrationContinuation';
+import {
+  captureSsoCallbackTicket,
+  clearSsoCallbackLifecycle,
+  getCapturedSsoCallbackApp,
+  getSsoCallbackLifecycleSnapshot,
+  markSsoCallbackAccountNotCreated,
+  markSsoCallbackAuthenticated,
+  markSsoCallbackError,
+  resolveSsoCallbackTicket,
+  tryBeginSsoCallbackProcessing,
+} from '../lib/ssoCallbackLifecycle';
 import { BrandLogo } from '../components/BrandLogo';
 
 type SsoCompleteSuccess = {
@@ -78,7 +89,9 @@ function logSsoCallback(resolvedReturnTo: string): void {
 }
 
 /** Remove sensitive ticket/app query params without adding history entries. */
-function scrubSensitiveCallbackParams(navigate: ReturnType<typeof useNavigate>): void {
+export function scrubSensitiveCallbackParams(
+  navigate: ReturnType<typeof useNavigate>,
+): void {
   const path = window.location.pathname || SSO_CALLBACK_PATH;
   const params = new URLSearchParams(window.location.search);
   const hadSensitive = params.has('ticket') || params.has('app');
@@ -145,13 +158,42 @@ async function clearLocalOperationalSession(): Promise<{ isolated: boolean }> {
   return { isolated: true };
 }
 
+function restoreUiFromLifecycle(
+  t: (key: string) => string,
+  setAccountNotCreated: (v: boolean) => void,
+  setError: (v: string | null) => void,
+): boolean {
+  const snap = getSsoCallbackLifecycleSnapshot();
+  if (snap?.phase === 'account_not_created') {
+    setAccountNotCreated(true);
+    setError(t('sso.callback.accountNotCreated'));
+    return true;
+  }
+  if (snap?.phase === 'error' && snap.errorMessage) {
+    setAccountNotCreated(false);
+    setError(snap.errorMessage);
+    return true;
+  }
+  // Remount after ANC success: continuation in sessionStorage, URL already scrubbed.
+  const held = readRegistrationContinuation()?.continuation_token;
+  if (held) {
+    const phase = (snap?.phase ?? 'idle') as string;
+    if (phase !== 'error' && phase !== 'authenticated') {
+      setAccountNotCreated(true);
+      setError(t('sso.callback.accountNotCreated'));
+      markSsoCallbackAccountNotCreated();
+      return true;
+    }
+  }
+  return false;
+}
+
 export function SsoCallbackPage() {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const [error, setError] = useState<string | null>(null);
   const [accountNotCreated, setAccountNotCreated] = useState(false);
   const [creatingAccount, setCreatingAccount] = useState(false);
-  const startedRef = useRef(false);
 
   const navigateSafe = (resolvedReturnTo: string) => {
     logSsoCallback(resolvedReturnTo);
@@ -159,6 +201,8 @@ export function SsoCallbackPage() {
   };
 
   const failWith = (message: string) => {
+    markSsoCallbackError(message);
+    setAccountNotCreated(false);
     setError(message);
   };
 
@@ -212,7 +256,9 @@ export function SsoCallbackPage() {
         return;
       }
       clearRegistrationContinuation();
+      clearSsoCallbackLifecycle();
       clearStoredSsoReturnTo();
+      markSsoCallbackAuthenticated();
       navigateSafe(resolveSafePostSsoDestination());
     } catch (err) {
       failWith(err instanceof Error ? err.message : t('sso.callback.genericError'));
@@ -222,16 +268,25 @@ export function SsoCallbackPage() {
   };
 
   useEffect(() => {
-    if (startedRef.current) return;
-    startedRef.current = true;
-
     const params = new URLSearchParams(window.location.search);
-    const ticket = params.get('ticket')?.trim() ?? '';
-    const app = params.get('app')?.trim().toUpperCase() ?? '';
+    const ticketFromUrl = params.get('ticket')?.trim() ?? '';
+    const appFromUrl = params.get('app')?.trim().toUpperCase() ?? '';
     const resolvedReturnTo = resolveSafePostSsoDestination();
+
+    // Capture BEFORE URL sanitization so remounts still have the ticket.
+    if (ticketFromUrl) {
+      captureSsoCallbackTicket(ticketFromUrl, appFromUrl);
+    }
+    const ticket = resolveSsoCallbackTicket(ticketFromUrl);
+    const app = appFromUrl || getCapturedSsoCallbackApp();
 
     scrubSensitiveCallbackParams(navigate);
     logSsoCallback(resolvedReturnTo);
+
+    // Remount after in-flight/completed callback: restore UI, do not treat as missing ticket.
+    if (restoreUiFromLifecycle(t, setAccountNotCreated, setError)) {
+      return;
+    }
 
     if (!ticket) {
       failWith(t('sso.callback.missingTicket'));
@@ -243,9 +298,45 @@ export function SsoCallbackPage() {
       return;
     }
 
+    if (!tryBeginSsoCallbackProcessing(ticket)) {
+      // Exactly-once: another mount already invoked sso-complete. Restore if possible.
+      if (restoreUiFromLifecycle(t, setAccountNotCreated, setError)) {
+        return;
+      }
+      // Still processing — keep spinner; outcome applied when phase updates via storage/poll.
+      // Poll sessionStorage briefly for continuation written by the in-flight request.
+      let cancelled = false;
+      const timer = window.setInterval(() => {
+        if (cancelled) return;
+        if (restoreUiFromLifecycle(t, setAccountNotCreated, setError)) {
+          window.clearInterval(timer);
+        }
+        const snap = getSsoCallbackLifecycleSnapshot();
+        if (snap?.phase === 'authenticated') {
+          window.clearInterval(timer);
+        }
+      }, 50);
+      window.setTimeout(() => {
+        window.clearInterval(timer);
+      }, 15000);
+      return () => {
+        cancelled = true;
+        window.clearInterval(timer);
+      };
+    }
+
     void (async () => {
       if (await wasTicketConsumed(ticket)) {
         clearStoredSsoReturnTo();
+        // Duplicate browser navigation with same ticket: prefer safe destination if already done.
+        const held = readRegistrationContinuation();
+        if (held?.continuation_token) {
+          markSsoCallbackAccountNotCreated();
+          setAccountNotCreated(true);
+          setError(t('sso.callback.accountNotCreated'));
+          return;
+        }
+        clearSsoCallbackLifecycle();
         navigateSafe(resolvedReturnTo);
         return;
       }
@@ -292,6 +383,7 @@ export function SsoCallbackPage() {
           });
           await markTicketConsumed(ticket);
           clearStoredSsoReturnTo();
+          markSsoCallbackAccountNotCreated();
           setAccountNotCreated(true);
           setError(t('sso.callback.accountNotCreated'));
           return;
@@ -331,20 +423,22 @@ export function SsoCallbackPage() {
 
         clearRegistrationContinuation();
         await markTicketConsumed(ticket);
-        const destination = resolveSafePostSsoDestination();
         clearStoredSsoReturnTo();
-        navigateSafe(destination);
+        markSsoCallbackAuthenticated();
+        clearSsoCallbackLifecycle();
+        navigateSafe(resolveSafePostSsoDestination());
       } catch (err) {
         await scrubFailedHandoffSession(priorUserId);
         failWith(err instanceof Error ? err.message : t('sso.callback.genericError'));
       }
     })();
-    // Capture-once lifecycle: do not re-run when searchParams change after scrub.
+    // Capture-once lifecycle: module gate handles remounts after URL scrub / App tree swap.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const handleSignOutAndRetry = () => {
     clearRegistrationContinuation();
+    clearSsoCallbackLifecycle();
     void logoutFromSplitlyAndCore();
   };
 
@@ -353,14 +447,15 @@ export function SsoCallbackPage() {
       void completeRegistration();
       return;
     }
-    // Fresh Create Account journey (no continuation): Auth Core register URL only.
     clearRegistrationContinuation();
+    clearSsoCallbackLifecycle();
     clearStoredSsoReturnTo();
     window.location.href = getAuthRegisterUrl(DEFAULT_SSO_RETURN);
   };
 
   const handleBackToSignIn = () => {
     clearRegistrationContinuation();
+    clearSsoCallbackLifecycle();
     window.location.href = getAuthLoginUrl(DEFAULT_SSO_RETURN);
   };
 
