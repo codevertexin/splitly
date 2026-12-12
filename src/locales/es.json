@@ -66,7 +66,10 @@
       "registrationGrantMissing": "La solicitud de creación de cuenta caducó o no es válida. Vuelve a Crear cuenta.",
       "registrationGrantExpired": "La solicitud de creación de cuenta caducó. Vuelve a Crear cuenta.",
       "sessionIsolationFailed": "No se pudo aislar la sesión anterior. Cierra sesión e inténtalo de nuevo.",
-
+      "reconciliationRequired": "Ya existe una cuenta SPLITLY asociada a este correo que necesita reconciliación segura. Contacta con soporte o inicia sesión con la cuenta existente.",
+      "identityConflict": "Esta cuenta SPLITLY está vinculada a otra identidad. No se puede completar automáticamente.",
+      "partialAccountCreation": "No se pudo completar la creación de la cuenta. Vuelve a Crear cuenta.",
+      "registrationTemporarilyUnavailable": "La creación de cuenta no está disponible temporalmente. Inténtalo de nuevo en unos momentos.",
       "missingTicket": "Falta el ticket SSO. Vuelve a iniciar sesión desde la página de acceso.",
       "invalidApp": "Este enlace no es para Splitly (app={{app}}).",
       "disabled": "El inicio de sesión Auth Core no está activo en este despliegue.",

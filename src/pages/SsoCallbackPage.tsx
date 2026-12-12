@@ -234,16 +234,21 @@ export function SsoCallbackPage() {
       if (!payload || payload.ok !== true) {
         const errPayload = payload as SsoCompleteError | null;
         const code = errPayload?.code;
+        // P4-OBS03: never surface raw DB/constraint messages to customers.
         if (code === 'registration_grant_expired') {
           failWith(t('sso.callback.registrationGrantExpired'));
         } else if (code === 'registration_grant_replayed' || code === 'registration_grant_missing') {
           failWith(t('sso.callback.registrationGrantMissing'));
+        } else if (code === 'reconciliation_required') {
+          failWith(t('sso.callback.reconciliationRequired'));
+        } else if (code === 'identity_conflict') {
+          failWith(t('sso.callback.identityConflict'));
+        } else if (code === 'partial_account_creation') {
+          failWith(t('sso.callback.partialAccountCreation'));
+        } else if (code === 'registration_temporarily_unavailable') {
+          failWith(t('sso.callback.registrationTemporarilyUnavailable'));
         } else {
-          failWith(
-            errPayload?.message ||
-              (fnError instanceof Error ? fnError.message : null) ||
-              t('sso.callback.genericError'),
-          );
+          failWith(t('sso.callback.genericError'));
         }
         return;
       }

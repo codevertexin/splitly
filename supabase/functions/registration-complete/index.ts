@@ -1,20 +1,19 @@
 /**
  * Explicit Splitly Create Account after verified post-auth continuation.
- * Does not consume SSO tickets. Does not mint session without a claimed grant.
+ * Reconciles with hosted auth.users → profiles trigger (no second profiles INSERT).
  */
 import { serve } from "https://deno.land/std@0.224.0/http/server.ts";
 import { corsHeadersForRequest, preflightResponse } from "../_shared/cors.ts";
 import { claimContinuation } from "../_shared/registrationContinuation.ts";
+import {
+  bindCentralIdentityToLocalProfile,
+  resolveDuplicateAuthUserWithoutUnsafeLink,
+  type ErrorBody,
+  type ProfileFields,
+} from "../_shared/profileIdentityBinding.ts";
 import { createClient, type SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
 
 const SSO_PLACEHOLDER_EMAIL_DOMAIN = "sso.codevertex.local";
-
-type ErrorBody = {
-  ok: false;
-  step: string;
-  code: string;
-  message: string;
-};
 
 function jsonResponse(req: Request, body: unknown, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -22,7 +21,6 @@ function jsonResponse(req: Request, body: unknown, status = 200) {
     headers: {
       ...corsHeadersForRequest(req),
       "Content-Type": "application/json",
-      // SEC-R01: continuation / session responses must not be cached.
       "Cache-Control": "no-store",
       Pragma: "no-cache",
     },
@@ -93,6 +91,7 @@ async function createSessionViaMagicLink(
   admin: SupabaseClient,
   anon: SupabaseClient,
   email: string,
+  expectedLocalUserId: string,
 ): Promise<{ access_token: string; refresh_token: string } | { error: ErrorBody }> {
   const { data: linkData, error: linkError } = await admin.auth.admin.generateLink({
     type: "magiclink",
@@ -103,8 +102,8 @@ async function createSessionViaMagicLink(
       error: {
         ok: false,
         step: "generate_link",
-        code: "generate_link_failed",
-        message: linkError.message,
+        code: "registration_temporarily_unavailable",
+        message: "Could not establish Splitly session",
       },
     };
   }
@@ -114,8 +113,8 @@ async function createSessionViaMagicLink(
       error: {
         ok: false,
         step: "generate_link",
-        code: "missing_token_hash",
-        message: "generateLink did not return properties.hashed_token",
+        code: "registration_temporarily_unavailable",
+        message: "Could not establish Splitly session",
       },
     };
   }
@@ -128,129 +127,53 @@ async function createSessionViaMagicLink(
       error: {
         ok: false,
         step: "verify_otp",
-        code: "verify_otp_failed",
-        message: verifyError.message,
+        code: "registration_temporarily_unavailable",
+        message: "Could not establish Splitly session",
       },
     };
   }
   const accessToken = sessionData.session?.access_token;
   const refreshToken = sessionData.session?.refresh_token;
-  if (!accessToken || !refreshToken) {
+  const sessionUserId = sessionData.session?.user?.id;
+  if (!accessToken || !refreshToken || !sessionUserId) {
     return {
       error: {
         ok: false,
         step: "verify_otp",
-        code: "missing_session",
-        message: "verifyOtp succeeded but session tokens are missing",
+        code: "registration_temporarily_unavailable",
+        message: "Could not establish Splitly session",
+      },
+    };
+  }
+  if (sessionUserId !== expectedLocalUserId) {
+    return {
+      error: {
+        ok: false,
+        step: "verify_otp",
+        code: "identity_conflict",
+        message: "Splitly session identity mismatch",
       },
     };
   }
   return { access_token: accessToken, refresh_token: refreshToken };
 }
 
-/**
- * ADP-R01 / SEC-R03: on duplicate email, never link by email alone.
- * Safe recovery paths:
- * 1) Profile already bound to this codevertex_user_id.
- * 2) Auth user exists for email with matching user_metadata.codevertex_user_id
- *    (partial createUser success without profile) → create missing profile only.
- */
-async function resolveDuplicateWithoutUnsafeLink(
-  admin: SupabaseClient,
-  codevertexUserId: string,
-  email: string,
-  profileFields: {
-    username: string;
-    full_name: string | null;
-    avatar_url: string | null;
-    preferred_language: string;
-    default_currency: string;
-    timezone: string;
-  },
-): Promise<{ localUserId: string } | { error: ErrorBody }> {
-  const { data: bound, error } = await admin
-    .from("profiles")
-    .select("id")
-    .eq("codevertex_user_id", codevertexUserId)
-    .maybeSingle();
-  if (error) {
-    return {
-      error: {
-        ok: false,
-        step: "identity_reconciliation",
-        code: "db_error",
-        message: error.message,
-      },
-    };
+function statusForCode(code: string): number {
+  switch (code) {
+    case "reconciliation_required":
+    case "identity_conflict":
+      return 409;
+    case "registration_grant_missing":
+    case "registration_grant_expired":
+    case "registration_grant_replayed":
+    case "registration_grant_wrong_app":
+      return 403;
+    case "partial_account_creation":
+    case "registration_temporarily_unavailable":
+      return 500;
+    default:
+      return 400;
   }
-  if (bound?.id) {
-    return { localUserId: bound.id as string };
-  }
-
-  // Partial-failure recovery: locate existing auth user via admin generateLink (no email-only link).
-  const { data: linkData, error: linkError } = await admin.auth.admin.generateLink({
-    type: "magiclink",
-    email,
-  });
-  if (linkError || !linkData?.user?.id) {
-    return {
-      error: {
-        ok: false,
-        step: "identity_reconciliation",
-        code: "reconciliation_required",
-        message:
-          "Duplicate email reported but local auth user could not be resolved safely; Owner intervention required",
-      },
-    };
-  }
-
-  const authUser = linkData.user;
-  const metaCv = (
-    authUser.user_metadata as { codevertex_user_id?: unknown } | null | undefined
-  )?.codevertex_user_id;
-  if (typeof metaCv !== "string" || metaCv.trim() !== codevertexUserId) {
-    return {
-      error: {
-        ok: false,
-        step: "identity_reconciliation",
-        code: "reconciliation_required",
-        message:
-          "Existing local account email matches Core identity but is not bound to codevertex_user_id; automatic email linking is disabled",
-      },
-    };
-  }
-
-  const { error: insertProfileError } = await admin.from("profiles").insert({
-    id: authUser.id,
-    codevertex_user_id: codevertexUserId,
-    username: profileFields.username,
-    full_name: profileFields.full_name,
-    avatar_url: profileFields.avatar_url,
-    preferred_language: profileFields.preferred_language,
-    default_currency: profileFields.default_currency,
-    timezone: profileFields.timezone,
-  });
-
-  if (insertProfileError) {
-    const { data: raced, error: raceErr } = await admin
-      .from("profiles")
-      .select("id")
-      .eq("codevertex_user_id", codevertexUserId)
-      .maybeSingle();
-    if (!raceErr && raced?.id) {
-      return { localUserId: raced.id as string };
-    }
-    return {
-      error: {
-        ok: false,
-        step: "create_profile",
-        code: "db_error",
-        message: insertProfileError.message,
-      },
-    };
-  }
-
-  return { localUserId: authUser.id };
 }
 
 serve(async (req) => {
@@ -263,7 +186,13 @@ serve(async (req) => {
   const anonKey = requireEnv("SUPABASE_ANON_KEY");
   const serviceKey = requireEnv("SUPABASE_SERVICE_ROLE_KEY");
   if (!supabaseUrl || !anonKey || !serviceKey) {
-    return fail(req, "env", "missing_secrets", "Missing SUPABASE_* secrets", 500);
+    return fail(
+      req,
+      "env",
+      "registration_temporarily_unavailable",
+      "Registration is temporarily unavailable",
+      500,
+    );
   }
 
   let body: {
@@ -302,12 +231,20 @@ serve(async (req) => {
   const claim = await claimContinuation(admin, rawToken);
   if (!claim.ok) {
     const status = claim.code === "db_error" ? 500 : 403;
-    return fail(req, "registration_grant", claim.code, claim.message, status);
+    const code =
+      claim.code === "db_error"
+        ? "registration_temporarily_unavailable"
+        : claim.code;
+    const message =
+      claim.code === "db_error"
+        ? "Registration is temporarily unavailable"
+        : claim.message;
+    return fail(req, "registration_grant", code, message, status);
   }
 
   const codevertexUserId = claim.row.codevertex_user_id;
 
-  // Idempotent: profile already exists for this Core id → mint session only.
+  // Idempotent: profile already bound to this Core id → mint session only.
   const { data: existingProfile, error: findError } = await admin
     .from("profiles")
     .select("id")
@@ -315,13 +252,34 @@ serve(async (req) => {
     .maybeSingle();
 
   if (findError) {
-    return fail(req, "find_profile", "db_error", findError.message, 500);
+    return fail(
+      req,
+      "find_profile",
+      "registration_temporarily_unavailable",
+      "Could not verify Splitly account state",
+      500,
+    );
   }
 
   const email = resolveEmail(
     typeof body.email === "string" ? body.email : null,
     codevertexUserId,
   );
+
+  const profileFields: ProfileFields = {
+    username: deriveSafeUsername(
+      typeof body.username === "string" ? body.username : null,
+      codevertexUserId,
+      email,
+    ),
+    full_name: typeof body.full_name === "string" ? body.full_name : null,
+    avatar_url: typeof body.avatar_url === "string" ? body.avatar_url : null,
+    preferred_language:
+      typeof body.preferred_language === "string" ? body.preferred_language : "en",
+    default_currency:
+      typeof body.default_currency === "string" ? body.default_currency : "EUR",
+    timezone: typeof body.timezone === "string" ? body.timezone : "UTC",
+  };
 
   let localUserId: string;
 
@@ -333,90 +291,91 @@ serve(async (req) => {
       email_confirm: true,
       user_metadata: {
         codevertex_user_id: codevertexUserId,
-        full_name: typeof body.full_name === "string" ? body.full_name : null,
-        username: typeof body.username === "string" ? body.username : null,
+        full_name: profileFields.full_name,
+        username: profileFields.username,
+        preferred_language: profileFields.preferred_language,
       },
     });
 
-    const safeUsername = deriveSafeUsername(
-      typeof body.username === "string" ? body.username : null,
-      codevertexUserId,
-      email,
-    );
-    const profileFields = {
-      username: safeUsername,
-      full_name: typeof body.full_name === "string" ? body.full_name : null,
-      avatar_url: typeof body.avatar_url === "string" ? body.avatar_url : null,
-      preferred_language:
-        typeof body.preferred_language === "string" ? body.preferred_language : "en",
-      default_currency:
-        typeof body.default_currency === "string" ? body.default_currency : "EUR",
-      timezone: typeof body.timezone === "string" ? body.timezone : "UTC",
-    };
-
     if (createUserError || !createdUser?.user) {
       if (createUserError && isDuplicateEmailCreateUserError(createUserError)) {
-        const linkResult = await resolveDuplicateWithoutUnsafeLink(
+        const linkResult = await resolveDuplicateAuthUserWithoutUnsafeLink(
           admin,
           codevertexUserId,
           email,
           profileFields,
         );
         if ("error" in linkResult) {
-          return jsonResponse(req, linkResult.error, 409);
+          return jsonResponse(
+            req,
+            linkResult.error,
+            statusForCode(linkResult.error.code),
+          );
         }
         localUserId = linkResult.localUserId;
       } else {
         return fail(
           req,
           "create_auth_user",
-          "create_user_failed",
-          createUserError?.message ?? "auth.admin.createUser returned no user",
+          "registration_temporarily_unavailable",
+          "Could not create Splitly account",
           500,
         );
       }
     } else {
+      // Hosted trigger materializes profiles(id=auth.users.id). Bind CV id — never INSERT.
       localUserId = createdUser.user.id;
-      const { error: insertProfileError } = await admin.from("profiles").insert({
-        id: localUserId,
-        codevertex_user_id: codevertexUserId,
-        username: profileFields.username,
-        full_name: profileFields.full_name,
-        avatar_url: profileFields.avatar_url,
-        preferred_language: profileFields.preferred_language,
-        default_currency: profileFields.default_currency,
-        timezone: profileFields.timezone,
-      });
-
-      if (insertProfileError) {
-        // SEC-R03: prefer race-winner profile for same Core id; do not delete auth user.
-        const { data: raced, error: raceErr } = await admin
-          .from("profiles")
-          .select("id")
-          .eq("codevertex_user_id", codevertexUserId)
-          .maybeSingle();
-        if (!raceErr && raced?.id) {
-          localUserId = raced.id as string;
-        } else {
-          // Contained partial state: auth user exists with matching metadata; grant already
-          // consumed. Caller must obtain a fresh continuation (Sign In / Create Account) so
-          // duplicate-email recovery can complete the missing profile.
-          return fail(
-            req,
-            "create_profile",
-            "partial_account_creation",
-            insertProfileError.message,
-            500,
-          );
-        }
+      const bindResult = await bindCentralIdentityToLocalProfile(
+        admin,
+        localUserId,
+        codevertexUserId,
+        profileFields,
+      );
+      if ("error" in bindResult) {
+        return jsonResponse(
+          req,
+          bindResult.error,
+          statusForCode(bindResult.error.code),
+        );
       }
+      localUserId = bindResult.localUserId;
     }
   }
 
-  const sessionResult = await createSessionViaMagicLink(admin, anon, email);
+  // Final binding verification before session issuance.
+  const { data: verified, error: verifyErr } = await admin
+    .from("profiles")
+    .select("id, codevertex_user_id")
+    .eq("id", localUserId)
+    .maybeSingle();
+
+  if (
+    verifyErr ||
+    !verified?.id ||
+    verified.id !== localUserId ||
+    verified.codevertex_user_id !== codevertexUserId
+  ) {
+    return fail(
+      req,
+      "identity_binding",
+      "partial_account_creation",
+      "Splitly account could not be completed; restart Create Account",
+      500,
+    );
+  }
+
+  const sessionResult = await createSessionViaMagicLink(
+    admin,
+    anon,
+    email,
+    localUserId,
+  );
   if ("error" in sessionResult) {
-    const status = sessionResult.error.step === "verify_otp" ? 502 : 500;
-    return jsonResponse(req, sessionResult.error, status);
+    return jsonResponse(
+      req,
+      sessionResult.error,
+      statusForCode(sessionResult.error.code),
+    );
   }
 
   return jsonResponse(req, {
